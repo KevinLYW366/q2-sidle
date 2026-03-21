@@ -14,9 +14,9 @@ from q2_sidle._utils import (degen_sub,
 
 
 def reconstruct_fragment_rep_seqs(
-    reconstruction_map: pd.DataFrame, 
-    reconstruction_summary:pd.DataFrame,
-    aligned_sequences:pd.Series,
+    reconstruction_map: pd.DataFrame,
+    reconstruction_summary: pd.DataFrame,
+    aligned_sequences: pd.Series,
     ) -> pd.Series:
     """
     Assembles fragments from assemblies that include multiple sequences
@@ -64,42 +64,59 @@ def reconstruct_fragment_rep_seqs(
         sequence alignment
 
     """
+    # Gets the total number of database sequences mapped in the summary.
     reconstruction_summary = reconstruction_summary.copy()
-    reconstruction_summary['num_seqs_mapped'] =         pd.Series({i: i.count("|") + 1 for i in reconstruction_summary.index})
+    reconstruction_summary['num_seqs_mapped'] = pd.Series(
+        {i: i.count("|") + 1 for i in reconstruction_summary.index}
+    )
     if (reconstruction_summary['num_seqs_mapped'] == 1).all():
         return pd.Series({'1': DNA('ATCG')})
 
+    # Filters down to only clusters that include multiple sequences.
     multiple_mapped = reconstruction_summary['num_seqs_mapped'] > 1
     multiple_mapped = multiple_mapped.index[multiple_mapped].values
-    reconstruction_map =         reconstruction_map.loc[reconstruction_map['clean_name'].isin(
-            multiple_mapped)].copy()
+    reconstruction_map = reconstruction_map.loc[
+        reconstruction_map['clean_name'].isin(multiple_mapped)
+    ].copy()
 
+    # Pulls the aligned reference sequences for the multi-mapped clusters and
+    # keeps the per-clean_name grouped members for later fallback recovery.
     reconstruction_map['sequence'] = aligned_sequences.loc[reconstruction_map.index]
     reconstruction_map.reset_index(inplace=True)
     reconstruction_map.sort_values(['clean_name', 'first-region'], inplace=True)
-
     grouped_sequences = reconstruction_map.groupby(
         'clean_name', sort=False
     )['sequence'].apply(list).to_dict()
 
+    # Calculates and degaps the consensus sequence for each reconstructed
+    # cluster, then attaches the outer primer information needed to recover the
+    # fragment boundaries.
     concensus_map = pd.concat(axis=1, objs=[
         reconstruction_map.groupby('clean_name', sort=False)['sequence'].apply(
-            _group_concensus),
+            _group_concensus
+        ),
         reconstruction_map.groupby('clean_name', sort=False)[
             'first-fwd-primer'
         ].first(),
         reconstruction_map.sort_values('last-region').groupby(
             'clean_name', sort=False
-        )[['last-fwd-primer', 'last-kmer-length']].last()
+        )[['last-fwd-primer', 'last-kmer-length']].last(),
     ])
 
-    fwd_rep = {primer: _expand_primer(primer, None)
-               for primer in concensus_map['first-fwd-primer'].unique()}
-    rev_rep = {primer: _expand_primer(primer, None)
-               for primer in concensus_map['last-fwd-primer'].unique()}
+    # Determines the positions for each of the primer regions. We first look
+    # for an exact match using regex.
+    fwd_rep = {
+        primer: _expand_primer(primer, None)
+        for primer in concensus_map['first-fwd-primer'].unique()
+    }
+    rev_rep = {
+        primer: _expand_primer(primer, None)
+        for primer in concensus_map['last-fwd-primer'].unique()
+    }
     concensus_map['f_exact'] = concensus_map['first-fwd-primer'].replace(fwd_rep)
     concensus_map['r_exact'] = concensus_map['last-fwd-primer'].replace(rev_rep)
 
+    # Finds sequences with exact matches.
     concensus_map['start'] = concensus_map[['sequence', 'f_exact']].astype(str).apply(
         _find_exact_forward, axis=1
     )
@@ -107,19 +124,24 @@ def reconstruct_fragment_rep_seqs(
         _find_exact_forward, axis=1
     )
 
+    # Finds fuzzy matches when an exact primer match is not available. Start
+    # and end are repaired independently because only one boundary may fail.
     missing_start = concensus_map['start'].isna()
     if missing_start.any():
-        concensus_map.loc[missing_start, 'start'] =             concensus_map.loc[missing_start, ['sequence', 'first-fwd-primer']].apply(
-                _find_approx_forward, axis=1
-            )
+        concensus_map.loc[missing_start, 'start'] = concensus_map.loc[
+            missing_start, ['sequence', 'first-fwd-primer']
+        ].apply(_find_approx_forward, axis=1)
     missing_end = concensus_map['end'].isna()
     if missing_end.any():
-        concensus_map.loc[missing_end, 'end'] =             concensus_map.loc[missing_end, ['sequence', 'last-fwd-primer']].apply(
-                _find_approx_forward, axis=1
-            )
+        concensus_map.loc[missing_end, 'end'] = concensus_map.loc[
+            missing_end, ['sequence', 'last-fwd-primer']
+        ].apply(_find_approx_forward, axis=1)
     concensus_map['end'] = concensus_map[['end', 'last-kmer-length']].sum(axis=1)
     concensus_map['consensus_len'] = concensus_map['sequence'].apply(_sequence_length)
 
+    # Builds the fragment for each clean_name. The standard slice is attempted
+    # first; if it is empty, progressively broader fallbacks are used so the
+    # function can still return a biologically plausible non-empty sequence.
     debug_rows = []
     fragments = {}
     for clean_name, row in concensus_map.iterrows():
@@ -138,6 +160,8 @@ def reconstruct_fragment_rep_seqs(
                 'final_sequence': final_sequence,
             })
 
+    # Logs the exceptional cases only: any cluster that needed fallback
+    # recovery, or any cluster that still ended up empty after recovery.
     for debug_row in debug_rows:
         print(
             'FRAGMENT_DEBUG '
